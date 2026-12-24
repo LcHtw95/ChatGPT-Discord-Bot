@@ -1,0 +1,767 @@
+#!/usr/bin/env node
+// 省錢羅盤｜靜態網站建置腳本（零相依）。
+// 用法：node build.mjs
+// 環境變數：SITE_URL（正式網址；沒設時依序讀 Vercel、Cloudflare Pages 提供的變數，見 scripts/site-url.mjs）、
+//   LINK_STYLE=clean|explicit、BUILD_DATE=YYYY-MM-DD、REPO_URL、OUT_DIR、SPA=1、DATA_DIR（測試用，預設 data）
+import { readFileSync, writeFileSync, mkdirSync, rmSync, cpSync, existsSync, readdirSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { buildIndex, rank, upcoming, validity, isLive, matchLevel, addDays, todayTaipei, fmtDate, fmtRate, fmtMoney, headlineTier, daysBetween, accountInterest } from './src/assets/engine.js';
+import { esc, safeUrl, resultsList, rewardRow, sourceLine, validityBadge, confidenceLabel, interestCell, answerLine, bestFree, isFree, reqChips, pendingText, scopeNote, tierRange, rateCell, TOP_N, MAX_AMOUNT } from './src/assets/render.js';
+import { resolveSiteUrl } from './scripts/site-url.mjs';
+
+const root = dirname(fileURLToPath(import.meta.url));
+const dist = join(root, process.env.OUT_DIR || 'dist');
+// 建置會先清空輸出資料夾：只允許專案底下的子資料夾，設錯環境變數時不會刪到別的地方
+if (!resolve(dist).startsWith(root + '/') || /^(src|data|scripts|tests|docs|\.git|\.github|node_modules)(\/|$)/.test(resolve(dist).slice(root.length + 1))) throw new Error(`OUT_DIR 必須是專案底下專用的輸出資料夾：${process.env.OUT_DIR}`);
+const dataDir = resolve(root, process.env.DATA_DIR || 'data');
+const siteUrl = resolveSiteUrl(process.env);
+if (siteUrl.warning) console.warn(siteUrl.warning);
+const SITE_URL = siteUrl.url;
+const EXPLICIT = (process.env.LINK_STYLE || 'clean') === 'explicit';
+// SPA=1：輸出單一 index.html，其餘頁面內容放在 data/pages/*.json，以 #name 切換（供只支援 hash 的代管環境）
+const SPA = process.env.SPA === '1';
+const routeName = (p) => (p === '' ? 'home' : p.split('/').filter(Boolean).join('--'));
+const TODAY = process.env.BUILD_DATE || todayTaipei();
+if (!/^\d{4}-\d{2}-\d{2}$/.test(TODAY) || Number.isNaN(Date.parse(TODAY))) throw new Error(`BUILD_DATE 必須是 YYYY-MM-DD：${TODAY}`);
+// 原始碼與回報錯誤的連結只在明確設定 REPO_URL 時輸出（GitHub Pages 由 pages.yml 傳入）：
+// 沒有設定就不對外宣稱「公開在 GitHub」，也不放一個建置時無法確認存在的網址。
+const REPO_URL = process.env.REPO_URL ? safeUrl(process.env.REPO_URL.trim().replace(/\/+$/, '')) : '';
+if (process.env.REPO_URL && !REPO_URL) throw new Error('REPO_URL 必須是 https 網址');
+if (!REPO_URL && (process.env.CI || process.env.VERCEL || process.env.CF_PAGES || process.env.GITHUB_ACTIONS)) console.warn('提醒：沒有設定 REPO_URL，頁尾的「回報錯誤」與關於頁的原始碼連結不會輸出。repo 已公開並開啟 Issues 時，請設定環境變數 REPO_URL 後重新部署。');
+const BASE_PATH = new URL(SITE_URL + '/').pathname;
+const SITE = '省錢羅盤';
+const REF_AMOUNT = 1000;
+
+const load = (name, fallback) => {
+  const p = join(dataDir, 'site', name);
+  return existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : fallback;
+};
+const loadOpt = (name) => (existsSync(join(dataDir, name)) ? JSON.parse(readFileSync(join(dataDir, name), 'utf8')) : null);
+const channelsDoc = load('channels.json', JSON.parse(readFileSync(join(dataDir, 'channels.json'), 'utf8')));
+const cards = load('cards.json', []);
+const accounts = load('accounts.json', []);
+const payments = load('payments.json', []);
+const merchants = load('merchants.json', []);
+const invest = load('invest.json', []);
+
+// 資料檔的 id 會變成網址路徑、檔名與 HTML 屬性。驗證腳本與 CI 之外，建置時自己再擋一次：
+// 格式不對就中止，不產生任何頁面（輸出時另外一律經過 esc，網址只接受 https，見 safeUrl）。
+{
+  const ID = /^[a-z0-9][a-z0-9-]*$/;
+  const bad = [];
+  const check = (list, kind, key = 'id') => { for (const x of list || []) if (typeof x?.[key] !== 'string' || !ID.test(x[key])) bad.push(`${kind} ${JSON.stringify(x?.[key])}`); };
+  check(channelsDoc.categories, '類別'); check(channelsDoc.channels, '通路'); check(channelsDoc.channels, '通路的類別', 'category');
+  check(cards, '信用卡'); check(accounts, '帳戶'); check(payments, '支付'); check(invest, '理財項目'); check(merchants, '通路攻略', 'channelId');
+  if (bad.length) throw new Error(`資料檔的 id 格式不合法（只能用小寫英數與連字號），已中止建置：${bad.slice(0, 10).join('、')}`);
+}
+const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : 0);
+const isDay = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
+
+// 新鮮度檢查結果（scripts/check-sources.mjs 產生）：官方頁面在查核後有變動的資料，標上 changedSince
+const fresh = loadOpt('freshness.json');
+if (fresh) {
+  const changedAt = new Map((fresh.changed || []).filter((c) => isDay(c.changedAt)).map((c) => [c.url, c.changedAt]));
+  const mark = (n) => {
+    if (Array.isArray(n)) return n.forEach(mark);
+    if (!n || typeof n !== 'object') return;
+    if (n.source?.url && changedAt.has(n.source.url) && changedAt.get(n.source.url) > (n.source.verifiedAt || '')) n.source.changedSince = changedAt.get(n.source.url);
+    for (const [k, v] of Object.entries(n)) if (k !== 'source' && v && typeof v === 'object') mark(v);
+  };
+  if (changedAt.size) [cards, accounts, payments, merchants, invest].forEach(mark);
+}
+// 官方來源實際被讀取的紀錄（每個網址最後一次讀取的日期與能不能用內容指紋比對）。
+// checkedAt 是「最後一次嘗試」的日期，讀取失敗也會寫；對外說「讀取官方來源做比對」只算讀取成功的那一次：
+// okAt（check-sources.mjs 在成功時寫入），舊紀錄沒有 okAt 時看最後一次嘗試是不是成功（status 200）。
+const sourceState = Object.values(loadOpt('source-state.json') || {}).filter((x) => x && typeof x === 'object');
+const okDay = (x) => (isDay(x.okAt) ? x.okAt : x.status === 200 && isDay(x.checkedAt) ? x.checkedAt : null);
+const lastFetch = sourceState.map(okDay).filter(Boolean).sort().pop() || null;
+const lastTry = sourceState.map((x) => x.checkedAt).filter(isDay).sort().pop() || null;
+const index = buildIndex(channelsDoc);
+const merchantBy = new Map(merchants.map((m) => [m.channelId, m]));
+const channelName = (id) => index.get(id)?.name || '';
+const kidsOf = (catId) => channelsDoc.channels.filter((c) => c.category === catId);
+const RANK = { today: TODAY, amount: REF_AMOUNT };
+// 這個通路或類別在建置當天有沒有任何回饋資料（含限新戶與已公告尚未生效的）
+const hasData = (t) => rank(cards, t, { ...RANK, includeNew: true }).length + rank(payments, t, { ...RANK, includeNew: true }).length
+  + upcoming(cards, t, TODAY).length + upcoming(payments, t, TODAY).length > 0;
+const emptyIds = new Set([...index.values()].filter((t) => !hasData(t)).map((t) => t.id));
+// 沒有「整個類別都適用」的回饋的類別（保費、電信費等：回饋規則指名的是底下的通路）：查詢器不列「整個類別」這個選項。
+const emptyCats = channelsDoc.categories.filter((c) => emptyIds.has(c.id)).map((c) => c.id);
+// 其中只有一個通路的類別不產生類別頁（內容只會是「沒有資料」，而且和那個通路的頁面重複）；有多個通路的改成導覽頁。
+const noPage = new Set(emptyCats.filter((id) => kidsOf(id).length <= 1));
+const hasPage = (id) => index.has(id) && !noPage.has(id);
+const pendingCards = cards.filter((c) => c.pendingRefresh || !c.rewards.some((r) => validity(r, TODAY) !== 'expired')).length;
+const maxDate = (list) => list.filter(isDay).sort().pop() || null;
+const verifiedOf = (recs) => maxDate(recs.map((r) => r?.source?.verifiedAt));
+/**
+ * 一頁內容最後變動的日期（sitemap 的 lastmod）：各筆資料的查核日之外，也算進「依日期發生的變動」——
+ * 新一期生效（validFrom）與優惠到期（validUntil 的隔天），換期後內容大改的頁面才不會還掛著舊的查核日。只取建置日以前的日期。
+ * gone：已經不在頁面上、但到期日要算進去的紀錄（合併時剔除的過期資料，見各筆資料的 expired）。
+ */
+const dayAfter = (d) => (isDay(d) ? addDays(d, 1) : null);
+const changedOf = (recs, gone = []) => maxDate([
+  ...recs.map((r) => r?.source?.verifiedAt), ...recs.map((r) => r?.validFrom), ...[...recs, ...gone].map((r) => dayAfter(r?.validUntil)),
+].filter((d) => isDay(d) && d <= TODAY));
+/** 這個通路（或類別）曾經適用、現在已到期的回饋：還留在資料裡的過期紀錄，加上合併時剔除的。 */
+const goneFor = (target) => [...cards, ...payments].flatMap((o) => [...(o.rewards || []), ...(o.expired || [])])
+  .filter((r) => isDay(r.validUntil) && r.validUntil < TODAY && Array.isArray(r.channels) && matchLevel(r, target) >= 0);
+const DATA_DATE = verifiedOf([...cards.flatMap((c) => c.rewards), ...payments.flatMap((p) => p.rewards || []), ...accounts.flatMap((a) => a.tiers), ...merchants.flatMap((m) => m.tips || []), ...invest.flatMap((i) => i.facts || [])]);
+/** 網頁標題用的短名稱：去掉全形括號裡的補充說明（頁面內文仍用完整名稱）。 */
+const shortName = (s) => String(s).replace(/（[^）]*）/g, '').trim() || String(s);
+
+// 靜態資產的版本：內容有變，網址（?v=）就跟著變，瀏覽器與代管平台的快取不會拿舊腳本配新頁面。
+// 單頁版放在只認檔名的代管環境，不加查詢字串。
+const ASSET_VER = (() => {
+  const h = createHash('sha256');
+  for (const f of readdirSync(join(root, 'src/assets')).sort()) h.update(f + '\0').update(readFileSync(join(root, 'src/assets', f)));
+  return h.digest('hex').slice(0, 10);
+})();
+const asset = (base, name) => `${base}assets/${name}${SPA ? '' : `?v=${ASSET_VER}`}`;
+
+// ---------- 版面 ----------
+const NAV = [
+  ['', '查詢'], ['channels/', '通路'], ['cards/', '信用卡'], ['accounts/', '數位帳戶'], ['payments/', '行動支付'],
+  ['guides/', '攻略'], ['invest/', '理財'], ['deadlines/', '到期清單'], ['about/', '關於'],
+];
+const pages = [];
+// 頁面產生超過這麼多天，瀏覽器端會在頁面上方提醒（每天重建的設計下，正常不會超過 1 天）
+const STALE_DAYS = 2;
+// 代管環境重新發布時會重載頁面；這段依該環境的規範保留使用者已輸入的欄位值
+const HOT_SNIPPET = existsSync(join(root, 'src/hot-snippet.html')) ? readFileSync(join(root, 'src/hot-snippet.html'), 'utf8').trim() : '';
+
+function mk(path) {
+  const segs = path === '' ? [] : path.replace(/\/$/, '').split('/');
+  const depth = path.endsWith('.html') ? segs.length - 1 : segs.length;
+  // 404 頁會在任意深度的網址被送出，資產與連結必須用站台根路徑
+  const base = path === '404.html' ? BASE_PATH : depth === 0 ? './' : '../'.repeat(depth);
+  // href 的結果直接寫進 HTML 屬性，所以在這裡就跳脫（路徑由已檢查過格式的 id 組成，跳脫只是多一層保險）
+  if (SPA) return { path, base: './', href: (p) => esc('#' + routeName(p)) };
+  const href = (p) => esc(base + p + (EXPLICIT && (p === '' || p.endsWith('/')) ? 'index.html' : ''));
+  return { path, base, href };
+}
+
+// 沒有伺服器標頭可設的代管環境（GitHub Pages、Cloudflare Pages）也要有內容安全政策：不允許任何行內指令或外部資源。
+// 單頁版不加：它必須帶 src/hot-snippet.html 的行內指令，代管環境也有自己的政策。frame-ancestors 寫在 meta 無效，留在 vercel.json。
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'";
+// 與 style.css 的 --surface 相同（頁首底色）；手動切換深淺色時由 theme.js 與 app.js 改寫
+const THEME_COLOR = { light: '#ffffff', dark: '#18201d' };
+
+function layout(path, { title, description, body, jsonld, noindex }) {
+  const { base, href } = mk(path);
+  const canonical = `${SITE_URL}/${path}`;
+  const full = path === '' ? `${SITE}｜消費前先查：信用卡與行動支付回饋比較` : `${title}｜${SITE}`;
+  const nav = NAV.map(([p, t]) => {
+    const cur = p === '' ? path === '' : path.startsWith(p);
+    return `<a href="${href(p)}"${cur ? ' aria-current="page"' : ''}>${t}</a>`;
+  }).join('');
+  const ld = [].concat(jsonld || []).map((j) => `<script type="application/ld+json">${JSON.stringify(j).replace(/</g, '\\u003c')}</script>`).join('\n');
+  const html = `<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${SPA ? '' : `<meta http-equiv="Content-Security-Policy" content="${esc(CSP)}">`}
+<title>${esc(full)}</title>
+<meta name="claude:search" content="省錢羅盤是台灣消費優惠與理財資訊整理站。選擇消費通路與金額，就能比較本站收錄的信用卡、行動支付的估算回饋、上限、條件與到期日，並查看數位帳戶活存利率與通路省錢攻略。每筆資料附官方來源與查核日。">
+<meta name="description" content="${esc(description)}">
+<link rel="canonical" href="${esc(canonical)}">
+${noindex ? '<meta name="robots" content="noindex">' : ''}
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="${SITE}">
+<meta property="og:title" content="${esc(full)}">
+<meta property="og:description" content="${esc(description)}">
+<meta property="og:url" content="${esc(canonical)}">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="${esc(SITE_URL)}/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="${SITE}：消費前先查，信用卡與行動支付回饋比較">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="${THEME_COLOR.light}">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="${THEME_COLOR.dark}">
+<link rel="icon" href="${base}assets/favicon.svg" type="image/svg+xml">
+<script src="${asset(base, 'theme.js')}"></script>
+<link rel="stylesheet" href="${asset(base, 'style.css')}">
+${ld}
+</head>
+<body data-base="${base}" data-built="${TODAY}" data-stale-days="${STALE_DAYS}" data-explicit="${EXPLICIT ? '1' : ''}" data-spa="${SPA ? '1' : ''}">
+<a class="skip" href="#main">跳到主要內容</a>
+<header class="site-header">
+  <div class="wrap bar">
+    <a class="brand" href="${href('')}"><svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><circle cx="16" cy="16" r="14" fill="none" stroke="currentColor" stroke-width="2.5"/><path d="M21.5 10.5 18 18l-7.5 3.5L14 14z" fill="currentColor"/><circle cx="16" cy="16" r="1.6" fill="var(--bg)"/></svg><span>${SITE}</span></a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">選單</button>
+    <nav id="site-nav" class="nav" aria-label="主選單">${nav}</nav>
+    <button class="theme-toggle" type="button" aria-label="切換深色或淺色模式" title="切換深色或淺色模式">◐</button>
+  </div>
+</header>
+<main id="main" class="wrap">
+${body}
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <p><strong>${SITE}</strong>是民間獨立整理的資訊站，不是銀行、發卡機構、支付業者或政府機關；不代辦、不收件、不經手金流，目前未收受任何金融機構或商家的報酬。</p>
+    <p>優惠內容、回饋上限、適用通路與活動期間，一律以各機構官方公告為準；本站的回饋金額為估算值，排行只比較本站收錄的卡片與支付工具。內容屬一般性資訊，不構成個別的財務、投資、稅務或法律建議。請量入為出，不要為了回饋而超額消費。</p>
+    <p class="muted">資料建置日 ${esc(fmtDate(TODAY))}　·　<a href="${href('about/')}">資料來源、方法與聲明</a>${REPO_URL ? `　·　<a href="${esc(REPO_URL)}/issues" target="_blank" rel="noopener">回報錯誤 ↗</a>` : ''}</p>
+  </div>
+</footer>
+<script type="module" src="${asset(base, 'app.js')}"></script>
+${SPA ? HOT_SNIPPET : ''}
+</body>
+</html>`;
+  return { html, full };
+}
+
+/**
+ * 登記一頁。opts.crumbs：麵包屑 [[路徑或 null, 名稱], ...]，會畫在內文最上面，並輸出成 BreadcrumbList 結構化資料；
+ * opts.lastmod：這一頁內容最後更新的日期（寫進 sitemap，沒有就不寫）。
+ */
+function page(path, opts) {
+  const ctx = mk(path);
+  const body = (opts.crumbs ? crumbs(ctx, opts.crumbs) + '\n' : '') + opts.body;
+  const jsonld = [].concat(opts.jsonld || []);
+  if (opts.crumbs) {
+    // 沒有連結的中間層不列；最後一層（本頁）用本頁網址
+    const items = opts.crumbs.map(([p, t], i) => ({ name: t, url: p !== null ? `${SITE_URL}/${p}` : i === opts.crumbs.length - 1 ? `${SITE_URL}/${path}` : null })).filter((x) => x.url);
+    jsonld.push({ '@context': 'https://schema.org', '@type': 'BreadcrumbList', itemListElement: items.map((x, i) => ({ '@type': 'ListItem', position: i + 1, name: x.name, item: x.url })) });
+  }
+  const { html, full } = layout(path, { ...opts, body, jsonld });
+  pages.push({ path, html, title: full, main: body, noindex: !!opts.noindex, lastmod: isDay(opts.lastmod) ? opts.lastmod : null });
+}
+
+const crumbs = (ctx, items) => `<nav class="crumbs" aria-label="目前位置">${items.map(([p, t]) => (p === null ? `<span>${esc(t)}</span>` : `<a href="${esc(ctx.href(p))}">${esc(t)}</a>`)).join('<span aria-hidden="true">›</span>')}</nav>`;
+
+// ---------- 查詢器（伺服端先畫好，瀏覽器端再接手互動） ----------
+function finderBox(ctx, target) {
+  // 首頁列出完整清單；通路頁只先放目前這一個選項，其餘由瀏覽器端用同一份資料補上
+  //（同一份 121 個選項的清單不必在每個通路頁各寫一次；沒有 JavaScript 時查詢器本來就不顯示）。
+  const groups = target ? '' : channelsDoc.categories.map((cat) => {
+    const opts = kidsOf(cat.id).map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');
+    return `<optgroup label="${esc(cat.name)}">${emptyIds.has(cat.id) ? '' : `<option value="${esc(cat.id)}">${esc(cat.name)}（整個類別）</option>`}${opts}</optgroup>`;
+  }).join('');
+  const current = target ? `<option value="${esc(target.id)}" selected>${esc(target.name)}${target.isCategory ? '（整個類別）' : ''}</option>` : '<option value="">請選擇通路</option>';
+  return `<form class="finder" id="finder" data-channel="${target ? esc(target.id) : ''}" novalidate>
+  <div class="field grow">
+    <label for="f-q">要去哪裡消費？</label>
+    <input id="f-q" type="text" inputmode="search" enterkeyhint="search" placeholder="例如：全聯、蝦皮、高鐵" autocomplete="off" autocapitalize="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-suggest">
+    <ul id="f-suggest" class="suggest" role="listbox" aria-label="通路建議" hidden></ul>
+    <p id="f-none" class="suggest none" hidden>找不到這個通路，可以改選相近的類別（例如「網購」「餐飲」）。</p>
+  </div>
+  <div class="field">
+    <label for="f-channel">或從清單選</label>
+    <select id="f-channel">${current}${groups}</select>
+  </div>
+  <div class="field narrow">
+    <label for="f-amount">消費金額（元）</label>
+    <input id="f-amount" type="number" inputmode="numeric" min="1" max="${MAX_AMOUNT}" step="1" value="${REF_AMOUNT}" aria-describedby="f-amount-err">
+  </div>
+  <p id="f-amount-err" class="field-err" hidden>請輸入 1 到 ${MAX_AMOUNT.toLocaleString('en-US')} 元之間的金額，排行才會重新估算。</p>
+  <fieldset class="opts">
+    <legend class="sr">篩選條件</legend>
+    <label><input id="f-owned" type="checkbox"> 只看我有的卡</label>
+    <label><input id="f-new" type="checkbox"> 包含新戶限定優惠</label>
+    <label><input id="f-nocond" type="checkbox"> 不看需達成資格或任務的優惠</label>
+  </fieldset>
+  <p id="r-status" class="sr" role="status"></p>
+</form>`;
+}
+
+/** 換期提醒：有卡片的優惠全數到期、新一期還沒補上時，說明排行為什麼變少。沒有這種卡時輸出隱藏的空位，瀏覽器端依當天日期再判斷一次。 */
+const pendingNote = () => `<p class="stale" id="pending-note"${pendingCards ? '' : ' hidden'}>${pendingCards ? esc(pendingText(pendingCards, cards.length)) : ''}</p>`;
+
+function channelResults(ctx, target, cardList) {
+  const payList = rank(payments, target, { today: TODAY, amount: REF_AMOUNT });
+  const soon = [...upcoming(cards, target, TODAY), ...upcoming(payments, target, TODAY)];
+  const m = merchantBy.get(target.id);
+  const rctx = { today: TODAY, amount: REF_AMOUNT, ownerHref: (id) => ctx.href(`cards/${id}/`), kind: 'card', target, channelName, free: bestFree(cardList) };
+  // 支付工具連到支付頁的該段落（單頁版的網址只有路由，不能再接錨點）
+  const pctx = { today: TODAY, amount: REF_AMOUNT, ownerHref: (id) => ctx.href('payments/') + (SPA ? '' : `#${id}`), kind: 'payment', target, channelName, free: bestFree(payList) };
+  // 靜態頁先列前 12 名，瀏覽器端接手後換成完整排行；沒有 JavaScript 時這段說明就是最後的狀態，所以不寫「載入完成後會顯示」
+  const rest = cardList.length > TOP_N ? `<p class="muted" id="r-rest">以上是估算回饋最高的 ${TOP_N} 張，另有 ${cardList.length - TOP_N} 張卡有資料；完整排行需要瀏覽器執行 JavaScript 才會顯示。</p>` : '';
+  return `<section id="results">
+  <h2 id="r-cards" tabindex="-1">信用卡回饋排行</h2>
+  <p class="muted" id="r-note">${esc(scopeNote({ amount: REF_AMOUNT, total: cards.length, matched: cardList.length }))}</p>
+  <div id="r-card-list">${SPA ? '<p class="hint">排行計算中…</p>' : resultsList(cardList.slice(0, TOP_N), rctx) + rest}</div>
+  <section id="r-pay"${payList.length ? '' : ' hidden'}><h2>支付工具本身的回饋</h2><p class="muted">行動支付的回饋通常可以和信用卡回饋疊加，但部分卡片綁定行動支付後回饋會變動，請看各卡的付款方式說明。</p><div id="r-pay-list">${SPA ? '' : resultsList(payList, pctx)}</div></section>
+  ${soon.length ? `<section data-live-group="upcoming" data-live-hide-empty><h2>已公告、尚未生效</h2><ul class="plain">${soon.slice(0, 8).map((e) => `<li data-live-row><strong>${esc(e.owner.issuer ? e.owner.issuer + ' ' : '')}${esc(e.owner.name)}</strong>：${esc(e.reward.title)}（${esc(fmtRate(e.reward.rate))}）${validityBadge(e.reward, TODAY)}</li>`).join('')}</ul></section>` : ''}
+  ${m ? merchantBlock(m) : ''}
+</section>`;
+}
+
+function merchantBlock(m) {
+  return `<section class="merchant">
+  <h2>${esc(channelName(m.channelId))}的會員制度與疊加順序</h2>
+  <p>${esc(m.program)}</p>
+  ${m.ownPay ? `<p><strong>自有支付：</strong>${esc(m.ownPay)}</p>` : ''}
+  ${m.stacking?.length ? `<h3>疊加順序</h3><ol class="steps">${m.stacking.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}
+  ${m.tips?.length ? `<h3>省錢作法</h3><ul class="tips">${m.tips.map((t) => `<li data-reward><p>${esc(t.text)} ${validityBadge(t, TODAY)}</p>${sourceLine(t)}</li>`).join('')}</ul>` : ''}
+</section>`;
+}
+
+// ---------- 首頁 ----------
+// 把到期紀錄依「到期日＋對象」分組，並標出該對象是否已收錄尚未生效的後續權益
+function groupByOwner(items) {
+  const all = collectDeadlines();
+  const hasNext = new Set(all.filter((i) => validity(i.rec, TODAY) === 'upcoming').map((i) => i.owner));
+  const groups = new Map();
+  for (const i of items) {
+    const key = i.rec.validUntil + '|' + i.owner;
+    if (!groups.has(key)) groups.set(key, { date: i.rec.validUntil, owner: i.owner, kind: i.kind, href: i.href, anchor: i.anchor, items: [], next: hasNext.has(i.owner) });
+    groups.get(key).items.push(i);
+  }
+  return [...groups.values()].sort((a, b) => a.date.localeCompare(b.date) || b.items.length - a.items.length);
+}
+/** 到期清單的連結：帶上該頁的錨點（單頁版的網址只有路由，不能再接錨點）。 */
+const dlHref = (ctx, i) => ctx.href(i.href) + (i.anchor && !SPA ? `#${i.anchor}` : '');
+function collectDeadlines() {
+  const items = [];
+  // anchor：連到該頁的哪一段（支付頁的段落、帳戶表的那一列）
+  const push = (kind, owner, rec, title, href, anchor = '') => items.push({ kind, owner, rec, title, href, anchor });
+  for (const c of cards) for (const r of c.rewards) push('信用卡', `${c.issuer} ${c.name}`, r, r.title, `cards/${c.id}/`);
+  for (const p of payments) for (const r of p.rewards || []) push('行動支付', p.name, r, r.title, 'payments/', p.id);
+  for (const a of accounts) for (const t of a.tiers) push('數位帳戶', `${a.bank} ${a.name}`, t, `活存年利率 ${fmtRate(t.rate)}`, 'accounts/', a.id);
+  for (const m of merchants) for (const t of m.tips || []) push('通路', channelName(m.channelId), t, t.text.slice(0, 40), `channels/${m.channelId}/`);
+  return items;
+}
+
+{
+  const ctx = mk('');
+  const dl = collectDeadlines().filter((i) => i.rec.validUntil && isLive(i.rec, TODAY) && daysBetween(TODAY, i.rec.validUntil) <= 21)
+    .sort((a, b) => a.rec.validUntil.localeCompare(b.rec.validUntil) || b.rec.rate - a.rec.rate);
+  const dlGroups = groupByOwner(dl);
+  const popular = ['pxmart', 'seven-eleven', 'costco', 'momo', 'shopee', 'ubereats', 'thsr', 'cpc', 'japan', 'agoda', 'insurance-premium', 'netflix'].filter((id) => index.has(id));
+  const body = `<section class="hero">
+  <h1>消費前先查：刷哪張、怎麼付比較划算</h1>
+  <p class="lead">選通路、填金額，比較本站收錄的 ${cards.length} 張信用卡與 ${payments.length} 種支付工具的估算回饋、上限、條件與到期日。每筆資料都附官方來源與查核日，過期自動標示。</p>
+  ${pendingNote()}
+  ${finderBox(ctx, null)}
+  <div id="results"><p class="hint js-only">先選一個通路，結果會顯示在這裡。也可以直接點下方的常用通路。</p><p class="hint no-js-only">${SPA
+      ? '這個單頁版需要 JavaScript 才能查詢與換頁，目前沒有啟用，或程式沒有載入成功。請開啟 JavaScript 後重新整理頁面；下方與選單裡的連結在這之前不會有作用。'
+      : '查詢器需要 JavaScript 才能使用，目前沒有啟用，或程式沒有載入成功。請從下方的「常用通路」或「看全部通路」進入，各通路頁都有信用卡回饋排行。'}</p></div>
+</section>
+<section>
+  <h2>常用通路</h2>
+  <ul class="grid chips-grid">${popular.map((id) => `<li><a class="tile" href="${ctx.href(`channels/${id}/`)}"><span>${esc(channelName(id))}</span><small>${esc(channelName(index.get(id).category))}</small></a></li>`).join('')}</ul>
+  <p><a href="${ctx.href('channels/')}">看全部 ${channelsDoc.channels.length} 個通路與 ${channelsDoc.categories.length} 個類別 →</a></p>
+</section>
+<section class="stats">
+  <ul class="grid stat-grid">
+    <li><b>${cards.length}</b><span>張信用卡與簽帳卡</span></li>
+    <li><b>${cards.reduce((n, c) => n + c.rewards.length, 0)}</b><span>筆回饋規則</span></li>
+    <li><b>${accounts.length}</b><span>個數位帳戶</span></li>
+    <li><b>${payments.length}</b><span>種支付與點數</span></li>
+  </ul>
+</section>
+<section data-live-group="hide">
+  <h2>21 天內到期</h2>
+  ${dlGroups.length ? `<ul class="deadline-list">${dlGroups.slice(0, 8).map((g) => `<li data-live-row><span class="tag">${esc(g.kind)}</span> <a href="${esc(dlHref(ctx, g))}"><strong>${esc(g.owner)}</strong></a>　${g.items.length} 筆於 ${esc(fmtDate(g.date))} 到期 ${validityBadge(g.items[0].rec, TODAY)}${g.next ? ' <span class="chip">已收錄後續權益</span>' : ' <span class="chip warn">後續權益未見公告</span>'}</li>`).join('')}</ul><p class="muted" data-live-empty hidden>列在這裡的項目都已經到期。</p><p><a href="${ctx.href('deadlines/')}">看完整到期清單<span data-live-total>（${dlGroups.length} 個項目、共 ${dl.length} 筆）</span>→</a></p>` : '<p class="muted">目前沒有即將到期的資料。</p>'}
+</section>
+<section class="how">
+  <h2>這個站怎麼幫你省</h2>
+  <ol class="steps">
+    <li><strong>先看通路：</strong>同一張卡在不同通路的回饋差很多，先選你要去的地方。</li>
+    <li><strong>再看上限與條件：</strong>高回饋多半有每月上限、需登錄或需切換方案，頁面會直接列出來；需要特定資格或登錄才有的回饋會另外標示。</li>
+    <li><strong>最後疊加：</strong>商家會員點數、行動支付、信用卡、導購平台可以一層一層疊，<a href="${ctx.href('guides/')}">攻略頁</a>有順序說明。</li>
+  </ol>
+  <p class="muted">排行只比較本站收錄的 ${cards.length} 張卡，金額是依你輸入的消費估算，不是保證拿得到的回饋。本站不放辦卡導流連結、不收推薦佣金，排序只看估算回饋金額。</p>
+</section>`;
+  page('', {
+    title: SITE,
+    description: `省錢羅盤整理台灣信用卡回饋、行動支付、數位帳戶活存利率與通路省錢攻略。選通路與金額，就能比較本站收錄的 ${cards.length} 張卡的估算回饋，每筆附官方來源、查核日與到期日。`,
+    body,
+    lastmod: TODAY,
+    jsonld: { '@context': 'https://schema.org', '@type': 'WebSite', name: SITE, url: SITE_URL + '/', inLanguage: 'zh-Hant-TW', description: '台灣消費優惠與理財資訊整理站' },
+  });
+}
+
+// ---------- 通路 ----------
+{
+  const ctx = mk('channels/');
+  const body = `<h1>依通路比較付款回饋</h1>
+<p class="lead">共 ${channelsDoc.channels.length} 個通路。點進去可以看本站收錄的信用卡在該通路的估算回饋排行、支付工具回饋與會員疊加攻略。</p>
+<input id="chan-filter" class="filter" type="search" placeholder="篩選通路名稱" aria-label="篩選通路名稱">
+<p id="filter-status" class="filter-status" role="status"></p>
+${channelsDoc.categories.map((cat) => {
+    const list = kidsOf(cat.id);
+    // 沒有整類適用回饋的類別：標題不連結，也不放「整個類別」的磁磚；類別名稱改併進底下各通路的篩選字串，輸入「繳稅」「水電瓦斯」仍找得到
+    const whole = !emptyIds.has(cat.id);
+    return `<section class="cat" data-filter-group><h2>${whole ? `<a href="${ctx.href(`channels/${cat.id}/`)}">${esc(cat.name)}</a>` : esc(cat.name)}</h2>
+<ul class="grid chips-grid">${list.map((c) => `<li data-filter-item="${esc([c.name, ...(c.aliases || []), ...(whole ? [] : [cat.name])].join(' ').toLowerCase())}"><a class="tile" href="${ctx.href(`channels/${c.id}/`)}"><span>${esc(c.name)}</span></a></li>`).join('')}
+${whole ? `<li data-filter-item="${esc(cat.name.toLowerCase())}"><a class="tile ghost" href="${ctx.href(`channels/${cat.id}/`)}"><span>${esc(cat.name)}（整個類別）</span></a></li>` : ''}</ul></section>`;
+  }).join('')}`;
+  page('channels/', { title: '依通路比較付款回饋', description: '全聯、7-ELEVEN、好市多、momo、蝦皮、高鐵、加油、海外消費等通路的信用卡估算回饋排行與疊加攻略，比較範圍為本站收錄的卡片。', body, crumbs: [['', '首頁'], [null, '通路']], lastmod: DATA_DATE });
+
+  for (const target of index.values()) {
+    if (noPage.has(target.id)) continue;
+    const c = mk(`channels/${target.id}/`);
+    const catId = target.isCategory ? null : target.category;
+    // 所屬類別沒有自己的頁面時，麵包屑不列那一層
+    const trail = [['', '首頁'], ['channels/', '通路'], ...(catId && hasPage(catId) ? [[`channels/${catId}/`, channelName(catId)]] : []), [null, target.name]];
+    const kids = target.isCategory ? `<ul class="grid chips-grid">${kidsOf(target.id).map((x) => `<li><a class="tile" href="${c.href(`channels/${x.id}/`)}"><span>${esc(x.name)}</span></a></li>`).join('')}</ul>` : '';
+    if (target.isCategory && emptyIds.has(target.id)) {
+      // 類別本身沒有整類適用的回饋：不畫空的排行，改成帶去底下通路的導覽頁，也不列入 sitemap
+      page(`channels/${target.id}/`, {
+        title: `${shortName(target.name)}類別的通路`,
+        description: `「${target.name}」類別底下的通路：${kidsOf(target.id).map((x) => x.name).join('、')}。本站沒有收錄整個類別都適用的回饋，請從各通路頁查看信用卡回饋排行。`,
+        crumbs: trail, noindex: true,
+        body: `<h1>${esc(target.name)}：這個類別的通路</h1>
+<p class="lead">本站目前沒有收錄整個「${esc(target.name)}」類別都適用的回饋，回饋規則是分別指定底下各個通路的。請選一個通路看它的信用卡回饋排行。</p>
+${kids}
+<p><a href="${c.href('channels/')}">看全部通路 →</a></p>`,
+      });
+      continue;
+    }
+    const cardList = rank(cards, target, RANK);
+    const top = cardList[0];
+    const free = bestFree(cardList);
+    const answer = answerLine(cardList, { amount: REF_AMOUNT, kind: 'card' });
+    // 說明文字不點名單一卡片，並寫明比較範圍與估算條件；需要資格、任務或登錄才有的回饋另外標示
+    const scope = `本站收錄的 ${cards.length} 張卡中，以消費 ${fmtMoney(REF_AMOUNT)} 估算`;
+    const both = free && top && !isFree(top.reward) && top.est.value > free.est.value;
+    const figure = !top || !(top.est.value > 0) ? ''
+      : both ? `${scope}：不需特定資格或登錄的回饋最高約 ${fmtMoney(free.est.value)}，達成指定資格、任務或登錄後最高約 ${fmtMoney(top.est.value)}。`
+        : free ? `${scope}，回饋最高約 ${fmtMoney(free.est.value)}（不需特定資格或登錄）。`
+          : `${scope}，達成指定資格、任務或登錄後回饋最高約 ${fmtMoney(top.est.value)}。`;
+    // 類別頁的標題帶「類別」兩個字，和同名的通路頁（例如「保費」）區分開來
+    const label = target.isCategory ? `${target.name}類別` : target.name;
+    const desc = figure ? `${label}刷哪張卡回饋較高？${figure}各筆回饋的上限、條件與到期日都附官方來源。`
+      : `${label}的信用卡回饋整理：本站收錄的 ${cards.length} 張卡目前沒有查到適用的現行回饋資料。這不代表沒有優惠，請以各發卡機構的官方公告為準。`;
+    const body = `<h1>${esc(label)}：刷哪張、怎麼付回饋較高</h1>
+${target.aliases?.length ? `<p class="muted">也稱：${target.aliases.map(esc).join('、')}</p>` : ''}
+${pendingNote()}
+<p class="answer" id="r-answer"${answer ? '' : ' hidden'}>${answer}</p>
+${finderBox(c, target)}
+${channelResults(c, target, cardList)}
+${target.isCategory ? `<section><h2>這個類別的通路</h2>${kids}</section>` : ''}`;
+    const m = merchantBy.get(target.id);
+    // 有卡片的優惠全數到期時，每個通路頁都會出現換期提醒，所以那一天也算這一頁的變動
+    const lastmod = changedOf([...rank(cards, target, { ...RANK, includeNew: true }), ...rank(payments, target, { ...RANK, includeNew: true }), ...upcoming(cards, target, TODAY), ...upcoming(payments, target, TODAY)].map((e) => e.reward).concat(m?.tips || []),
+      [...goneFor(target), ...(m?.expired || []), ...cards.map((c) => ({ validUntil: c.pendingRefresh }))]);
+    // 完全沒有資料（沒有回饋、也沒有會員攻略）的通路頁不列入 sitemap
+    page(`channels/${target.id}/`, { title: `${shortName(target.name)}${target.isCategory ? '類別' : ''}刷哪張卡？信用卡回饋比較`, description: desc, body, crumbs: trail, lastmod, noindex: emptyIds.has(target.id) && !m });
+  }
+}
+
+// ---------- 信用卡 ----------
+{
+  const ctx = mk('cards/');
+  const issuers = [...new Set(cards.map((c) => c.issuer))];
+  const body = `<h1>信用卡與簽帳卡資料庫</h1>
+<p class="lead">本站收錄 ${cards.length} 張現行卡片（不是市面上所有的卡）。勾選「我有這張」後，查詢器可以只比較你手上的卡（紀錄只存在你的瀏覽器）。</p>
+<p class="muted">每張卡下方的「收錄的回饋中最高」是單一筆回饋規則的回饋率，通常限指定通路或方案，並有上限、條件與期限，詳見卡片頁。</p>
+<input id="card-filter" class="filter" type="search" placeholder="篩選銀行或卡名" aria-label="篩選銀行或卡名">
+<p id="filter-status" class="filter-status" role="status"></p>
+${issuers.map((iss) => `<section data-filter-group><h2>${esc(iss)}</h2><ul class="card-list">${cards.filter((c) => c.issuer === iss).map((c) => {
+    // 代表數字不用「待確認」的資料（排行與卡片頁也不把它列為首選）；整張卡只有待確認的資料時才用，並標出來
+    const liveList = [...c.rewards].filter((r) => isLive(r, TODAY) && r.audience !== 'new').sort((a, b) => b.rate - a.rate);
+    const best = liveList.find((r) => r.source?.confidence !== 'low') || liveList[0];
+    // 回饋率旁邊一定帶條件標籤與有效狀態；有效狀態由瀏覽器端依當天日期更新，過期後會改標「已過期」
+    const bestHtml = best ? `<span class="card-best" data-reward>收錄的回饋中最高 <b>${esc(fmtRate(best.rate))}</b>（${esc(best.title)}）${reqChips(best)}${best.source?.confidence === 'low' ? ' <span class="conf low">待確認</span>' : ''} ${validityBadge(best, TODAY)}</span>　·　` : '';
+    return `<li class="card" data-filter-item="${esc((c.issuer + ' ' + c.name).toLowerCase())}">
+  <h3><a href="${ctx.href(`cards/${c.id}/`)}">${esc(c.name)}</a></h3>
+  <p>${esc(c.summary)}</p>
+  <p class="muted">${c.pendingRefresh ? `本站收錄的優惠已於 ${esc(fmtDate(c.pendingRefresh))} 到期，新一期權益查核中` : `${bestHtml}${c.rewards.length} 筆回饋規則`}</p>
+  <label class="own"><input type="checkbox" data-own="${esc(c.id)}"> 我有這張</label>
+</li>`;
+  }).join('')}</ul></section>`).join('')}`;
+  page('cards/', { title: '信用卡與簽帳卡資料庫', description: `本站收錄 ${cards.length} 張台灣現行信用卡與簽帳卡的回饋規則、上限、條件與到期日，逐筆附官方來源。`, body, crumbs: [['', '首頁'], [null, '信用卡']], lastmod: changedOf(cards.flatMap((c) => c.rewards), cards.flatMap((c) => [...(c.expired || []), { validUntil: c.pendingRefresh }])) });
+
+  for (const c of cards) {
+    const cc = mk(`cards/${c.id}/`);
+    // 「現行」只列今天有效的；已過期的資料不混在裡面（合併時通常已剔除，這裡是沒有先合併就建置時的保險）
+    const live = c.rewards.filter((r) => isLive(r, TODAY)).sort((a, b) => b.rate - a.rate);
+    const soon = c.rewards.filter((r) => validity(r, TODAY) === 'upcoming').sort((a, b) => b.rate - a.rate);
+    const rctx = { today: TODAY, channelName, channelHref: (id) => (hasPage(id) ? cc.href(`channels/${id}/`) : null) };
+    const official = safeUrl(c.officialUrl);
+    const officialLink = official ? `<a href="${esc(official)}" target="_blank" rel="noopener nofollow">官方卡片頁 ↗</a>` : '';
+    const body = `<h1>${esc(c.issuer)} ${esc(c.name)}</h1>
+<p class="lead">${esc(c.summary)}</p>
+<dl class="facts">
+  <div><dt>發卡機構</dt><dd>${esc(c.issuer)}</dd></div>
+  ${c.networks?.length ? `<div><dt>卡別</dt><dd>${c.networks.map(esc).join('、')}</dd></div>` : ''}
+  <div><dt>年費</dt><dd>${esc(c.annualFee)}</dd></div>
+  ${c.rewardCurrency ? `<div><dt>回饋形式</dt><dd>${esc(c.rewardCurrency)}</dd></div>` : ''}
+</dl>
+<p><label class="own"><input type="checkbox" data-own="${esc(c.id)}"> 我有這張（查詢時可只比較我有的卡）</label>　${officialLink}</p>
+${c.pendingRefresh ? `<div><p class="stale" role="status">本站收錄的這張卡優惠已於 ${esc(fmtDate(c.pendingRefresh))} 到期，新一期權益還在查核。請先以${officialLink || '官方卡片頁'}為準。</p></div>` : `<section data-live-group="count"><h2>現行回饋（<span data-live-count>${live.length}</span> 筆）</h2>
+<p class="stale" data-live-gone hidden>這一頁產生之後，下面列出的回饋都已經到期，僅供對照。新一期權益請以${officialLink || '官方卡片頁'}為準。</p>
+<p class="stale" data-live-moved hidden>這一頁產生之後，原本列在「已公告、尚未生效」的回饋已經生效，改列在這裡；已經到期的回饋排在後面並標示「已過期」。</p>
+<p class="muted" data-live-empty${live.length ? ' hidden' : ''}>目前沒有生效中的回饋。</p>
+<ul class="rewards" id="live-rewards">${live.map((r) => rewardRow(r, rctx)).join('')}</ul></section>`}
+${soon.length ? `<section data-live-group="upcoming" data-live-move="live-rewards" data-live-hide-empty><h2>已公告、尚未生效（<span data-live-count>${soon.length}</span> 筆）</h2><ul class="rewards">${soon.map((r) => rewardRow(r, rctx, ' data-live-row')).join('')}</ul></section>` : ''}
+${c.notes?.length ? `<h2>注意事項</h2><ul class="plain">${c.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+<p class="muted">本頁為自行整理的摘要，未包含全部條款。申辦或消費前請以${esc(c.issuer)}官方公告為準。</p>`;
+    page(`cards/${c.id}/`, { title: `${c.issuer} ${shortName(c.name)} 回饋整理`, description: `${c.issuer} ${c.name}的現行回饋率、上限、條件與到期日整理：${c.summary}`, body, crumbs: [['', '首頁'], ['cards/', '信用卡'], [null, `${c.issuer} ${c.name}`]], lastmod: changedOf(c.rewards, [...(c.expired || []), { validUntil: c.pendingRefresh }]) });
+  }
+}
+
+// ---------- 數位帳戶 ----------
+{
+  const ctx = mk('accounts/');
+  const sorted = [...accounts].sort((a, b) => accountInterest(b, 100000, TODAY).interest - accountInterest(a, 100000, TODAY).interest);
+  const body = `<h1>數位帳戶與高利活存比較</h1>
+<p class="lead">比較本站收錄的 ${accounts.length} 個帳戶的活存利率級距、適用金額、條件與期限。高利活存多半有金額上限、期間或任務條件，請看清楚再搬錢。</p>
+<form class="calc" id="acct-calc" novalidate>
+  <div class="field"><label for="a-balance">預計存入金額（元）</label><input id="a-balance" type="number" inputmode="numeric" min="0" step="1000" value="100000"></div>
+  <label><input id="a-new" type="checkbox" checked> 包含新戶限定利率</label>
+</form>
+<p class="muted" id="acct-note" role="status">依存入 ${fmtMoney(100000)} 放一年估算稅前利息，假設各級距的條件都有達成。</p>
+<details class="more calc-how"><summary>估算方式與假設</summary>
+<p class="muted small">假設今天存入並放滿一年，逐月計算。每個利率只在自己的有效期間內計入，到期後改用已收錄的下一期利率或牌告利率；標示「限前 N 個月」的短期優惠只計入那幾個月。到期後如果沒有收錄後續利率，那段期間不計息，金額下方會註明從哪一天起未計入。假設任務條件都有達成；實際利息以銀行計算為準。</p>
+</details>
+<p class="js-only"><button type="button" class="btn-ghost" id="tiers-toggle">展開全部級距與條件</button></p>
+<div class="table-wrap"><table class="accounts" id="acct-table">
+<thead><tr><th scope="col">帳戶</th><th scope="col">最高年利率</th><th scope="col">估算一年利息</th><th scope="col">利率級距與條件</th></tr></thead>
+<tbody>${sorted.map((a) => `<tr id="${esc(a.id)}" data-account="${esc(a.id)}">
+  <th scope="row"><strong>${esc(a.bank)}</strong><br>${esc(a.name)}${safeUrl(a.officialUrl) ? `<br><a href="${esc(safeUrl(a.officialUrl))}" target="_blank" rel="noopener nofollow">官方頁 ↗</a>` : ''}</th>
+  <td class="num" data-cell="rate">${rateCell(headlineTier(a, TODAY))}</td>
+  <td class="num" data-cell="interest">${interestCell(accountInterest(a, 100000, TODAY))}</td>
+  <td><details class="more tiers-wrap"><summary>看 ${a.tiers.length} 個利率級距、條件與官方來源</summary><ul class="tiers">${a.tiers.map((t) => `<li data-reward><b>${esc(fmtRate(t.rate))}</b>　${esc(tierRange(t))}${t.audience === 'new' ? ' <span class="chip warn">限新戶</span>' : ''}${t.audience === 'condition' ? ' <span class="chip">需達成條件</span>' : ''}${t.durationMonths ? ` <span class="chip warn">限前 ${esc(num(t.durationMonths))} 個月</span>` : ''} ${validityBadge(t, TODAY)}${t.condition ? `<br><span class="muted">${esc(t.condition)}</span>` : ''}${sourceLine(t)}</li>`).join('')}</ul>
+  ${perks(a)}</details></td>
+</tr>`).join('')}</tbody></table></div>
+<h2>看利率之前先知道</h2>
+<ul class="plain">
+  <li>活動利率通常只適用一定金額以內，超過的部分回到一般活儲利率。</li>
+  <li>「新戶」的定義各家不同，多數指從未開過該行任何存款帳戶。</li>
+  <li>存款保險對每一存款人在同一家要保機構有最高保額，細節見<a href="${ctx.href('invest/')}">理財頁</a>。</li>
+</ul>`;
+  page('accounts/', { title: '數位帳戶與高利活存比較', description: `比較 ${accounts.length} 個數位帳戶的活存年利率、適用金額上限、新戶與任務條件、活動期限與跨行免手續費次數，附官方來源。`, body, crumbs: [['', '首頁'], [null, '數位帳戶']], lastmod: changedOf(accounts.flatMap((a) => a.tiers), accounts.flatMap((a) => a.expired || [])) });
+}
+function perks(a) {
+  const p = a.perks || {};
+  const li = [];
+  if (p.freeTransfers) li.push(`<li>${esc(p.freeTransfers)}</li>`);
+  if (p.freeWithdrawals) li.push(`<li>${esc(p.freeWithdrawals)}</li>`);
+  for (const o of p.other || []) li.push(`<li>${esc(o)}</li>`);
+  for (const n of a.notes || []) li.push(`<li>${esc(n)}</li>`);
+  return li.length ? `<ul class="plain small">${li.join('')}</ul>` : '';
+}
+
+// ---------- 行動支付 ----------
+{
+  const ctx = mk('payments/');
+  const rctx = { today: TODAY, channelName, channelHref: (id) => (hasPage(id) ? ctx.href(`channels/${id}/`) : null) };
+  const body = `<h1>行動支付、電子支付與點數</h1>
+<p class="lead">支付工具本身的回饋，加上它和信用卡回饋怎麼疊。感應式錢包（Apple Pay、Google Pay）本身沒有回饋，回饋取決於綁定的卡。</p>
+${payments.map((p) => `<section class="pay" id="${esc(p.id)}">
+  <h2>${esc(p.name)}</h2>
+  <p>${esc(p.summary)}</p>
+  <dl class="facts">
+    <div><dt>經營者</dt><dd>${esc(p.operator)}</dd></div>
+    ${p.pointsCurrency ? `<div><dt>點數</dt><dd>${esc(p.pointsCurrency)}</dd></div>` : ''}
+    <div><dt>與信用卡疊加</dt><dd>${esc(p.howItStacks)}</dd></div>
+  </dl>
+  ${(p.rewards || []).length ? `<ul class="rewards">${p.rewards.map((r) => rewardRow(r, rctx)).join('')}</ul>` : '<p class="muted">目前沒有收錄此支付工具自身的現行回饋活動。</p>'}
+  ${p.notes?.length ? `<ul class="plain small">${p.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+  ${safeUrl(p.officialUrl) ? `<p><a href="${esc(safeUrl(p.officialUrl))}" target="_blank" rel="noopener nofollow">官方網站 ↗</a></p>` : ''}
+</section>`).join('')}`;
+  page('payments/', { title: '行動支付、電子支付與點數', description: 'LINE Pay、街口支付、全支付、icash Pay、悠遊付、Pi 拍錢包等支付工具的回饋、點數價值與信用卡疊加方式，附官方來源。', body, crumbs: [['', '首頁'], [null, '行動支付']], lastmod: changedOf(payments.flatMap((p) => p.rewards || []), payments.flatMap((p) => p.expired || [])) });
+}
+
+// ---------- 攻略 ----------
+{
+  const ctx = mk('guides/');
+  const body = `<h1>省錢攻略：回饋怎麼一層一層疊</h1>
+<p class="lead">同一筆消費最多可以拿到四層回饋。順序對了，不用多花錢就多拿一點。</p>
+<ol class="layers">
+  <li><h2>第一層：商家自己的會員與點數</h2><p>結帳前先出示會員條碼或登入會員。商家點數（例如超商、超市、百貨的會員點數）和你用什麼付款通常無關，是最容易漏掉的一層。</p></li>
+  <li><h2>第二層：支付工具</h2><p>行動支付或電子支付自己會給點數或折抵。重點是確認「這個支付綁信用卡付款」時，信用卡回饋還在不在，有些卡綁定特定支付後只剩基本回饋。</p></li>
+  <li><h2>第三層：信用卡</h2><p>從你手上的卡裡，選在該通路回饋較高、而且這個月上限還沒用完的那張。需要登錄或切換方案的，先做完再刷。</p></li>
+  <li><h2>第四層：導購平台（限網購）</h2><p>網購前先從導購平台點進商店再下單，可以另外拿到一筆回饋。注意要在同一個瀏覽器完成、不要中途改用 App，並留意哪些商品類別不計回饋。</p></li>
+</ol>
+<h2>五個容易踩到的地方</h2>
+<ul class="plain">
+  <li><strong>上限：</strong>回饋率再高，超過每月上限的部分只剩基本回饋。大額消費先算上限。</li>
+  <li><strong>登錄：</strong>需登錄的活動多半有名額，月初或活動開始當天先登錄。</li>
+  <li><strong>海外交易手續費：</strong>外幣計價或在海外結帳，發卡機構多半會另收國外交易手續費（常見約為交易金額的 1.5%，實際費率以各卡官方費用表為準），海外回饋要扣掉這筆才是實拿。</li>
+  <li><strong>不計回饋的項目：</strong>保費、稅款、水電瓦斯、儲值、代扣繳，多數卡的一般回饋不適用，要看專屬卡或專屬活動。</li>
+  <li><strong>期限：</strong>多數權益半年一換（6 月底、12 月底），到期前後記得回來看。</li>
+</ul>
+<h2>各通路的疊加攻略</h2>
+<ul class="grid chips-grid">${merchants.filter((m) => index.has(m.channelId)).map((m) => `<li><a class="tile" href="${ctx.href(`channels/${m.channelId}/`)}"><span>${esc(channelName(m.channelId))}</span><small>${m.tips?.length || 0} 個作法</small></a></li>`).join('')}</ul>`;
+  page('guides/', { title: '省錢攻略：回饋怎麼疊', description: '商家會員點數、行動支付、信用卡、導購平台四層回饋的疊加順序，以及上限、登錄、海外手續費等常見陷阱。', body, crumbs: [['', '首頁'], [null, '攻略']] });
+}
+
+// ---------- 理財 ----------
+{
+  const ctx = mk('invest/');
+  const SECTIONS = [['safety', '保障與風險'], ['deposit', '存款與利率'], ['tax', '稅務與健保補充保費'], ['broker', '投資的交易成本'], ['basics', '基本觀念與制度']];
+  const body = `<h1>理財資訊：制度、利率與費用</h1>
+<p class="lead">這裡只整理制度、官方利率與費用規則，不推薦任何個別股票、基金、ETF 或保險商品。</p>
+${SECTIONS.map(([id, name]) => {
+    const items = invest.filter((i) => i.section === id);
+    if (!items.length) return '';
+    return `<section><h2>${name}</h2>${items.map((it) => `<article class="info" id="${esc(it.id)}">
+  <h3>${esc(it.title)}</h3>
+  <p>${esc(it.body)}</p>
+  ${it.facts?.length ? `<div class="table-wrap"><table class="factable"><tbody>${it.facts.map((f) => {
+      const c = confidenceLabel(f.source);
+      return `<tr><th scope="row">${esc(f.label)}</th><td><strong>${esc(f.value)}</strong><br><span class="src"><span class="conf ${c.cls}">${esc(c.text)}</span><span>資料日 ${esc(fmtDate(f.asOf))}</span>${safeUrl(f.source?.url) ? `<a href="${esc(safeUrl(f.source.url))}" target="_blank" rel="noopener nofollow">${esc(f.source.title)} ↗</a>` : `<span>${esc(f.source?.title)}</span>`}</span></td></tr>`;
+    }).join('')}</tbody></table></div>` : ''}
+</article>`).join('')}</section>`;
+  }).join('')}
+<p class="muted">本頁內容為一般性資訊，不是投資建議。政府機關資料依各機關的資料開放宣告使用並標示出處。</p>`;
+  page('invest/', { title: '理財資訊：制度、利率與費用', description: '存款保險、定存牌告利率、利息與股利的稅務門檻、健保補充保費、台股交易成本等制度性資訊，逐筆附官方來源。', body, crumbs: [['', '首頁'], [null, '理財']], lastmod: verifiedOf(invest.flatMap((i) => i.facts || [])) });
+}
+
+// ---------- 到期清單 ----------
+{
+  const ctx = mk('deadlines/');
+  const all = collectDeadlines();
+  const ending = all.filter((i) => i.rec.validUntil && isLive(i.rec, TODAY) && daysBetween(TODAY, i.rec.validUntil) <= 60)
+    .sort((a, b) => a.rec.validUntil.localeCompare(b.rec.validUntil));
+  const soon = all.filter((i) => validity(i.rec, TODAY) === 'upcoming').sort((a, b) => a.rec.validFrom.localeCompare(b.rec.validFrom));
+  const reg = all.filter((i) => i.rec.needRegistration && isLive(i.rec, TODAY));
+  // data-live-*：站台還沒重建時，瀏覽器端依當天日期把已過期的列收起來、重算標題裡的筆數（見 app.js 的 refreshGroups）
+  const row = (i, live = false) => `<li data-reward${live ? ' data-live-row' : ''}><span class="tag">${esc(i.kind)}</span> <a href="${esc(dlHref(ctx, i))}"><strong>${esc(i.owner)}</strong>　${esc(i.title)}</a> ${validityBadge(i.rec, TODAY)}<span class="muted">　${i.rec.validFrom && validity(i.rec, TODAY) === 'upcoming' ? `${esc(fmtDate(i.rec.validFrom))} 起` : `${esc(fmtDate(i.rec.validUntil))} 止`}</span></li>`;
+  const groups = groupByOwner(ending);
+  const groupBlock = (g) => `<details class="dl-group" data-live-row data-n="${g.items.length}"><summary><span class="tag">${esc(g.kind)}</span> <strong>${esc(g.owner)}</strong>　${g.items.length} 筆 ${validityBadge(g.items[0].rec, TODAY)}${g.next ? ' <span class="chip">已收錄後續權益</span>' : ' <span class="chip warn">後續權益未見公告</span>'}</summary><ul class="deadline-list">${g.items.map((i) => row(i)).join('')}</ul></details>`;
+  const dates = [...new Set(groups.map((g) => g.date))];
+  const body = `<h1>到期與即將生效清單</h1>
+<p class="lead">60 天內到期的回饋與利率，以及已公告但尚未生效的新權益。銀行權益多在 6 月底與 12 月底換檔。</p>
+<p class="muted">「後續權益未見公告」表示查核當天在官方頁面還沒看到下一期的內容，不代表優惠一定結束；請在到期前後回官方頁面確認。</p>
+<section data-live-group="hide">
+<h2>60 天內到期（<span data-live-count>${groups.length}</span> 個項目、共 <span data-live-items>${ending.length}</span> 筆）</h2>
+${ending.length ? dates.map((d) => { const gs = groups.filter((g) => g.date === d); return `<div data-live-block><h3>${esc(fmtDate(d))} 到期（${gs.length} 個項目）</h3>${gs.map(groupBlock).join('')}</div>`; }).join('') + '<p class="muted" data-live-empty hidden>列在這裡的項目都已經到期。</p>' : '<p class="muted">目前沒有。</p>'}
+</section>
+<section data-live-group="upcoming">
+<h2>已公告、尚未生效（<span data-live-count>${soon.length}</span> 筆）</h2>
+${soon.length ? `<ul class="deadline-list">${soon.map((i) => row(i, true)).join('')}</ul><p class="muted" data-live-empty hidden>列在這裡的項目都已經生效或到期。</p>` : '<p class="muted">目前沒有收錄到已公告的新權益。</p>'}
+</section>
+<section data-live-group="hide">
+<h2>需要登錄才有回饋（<span data-live-count>${reg.length}</span> 筆）</h2>
+${reg.length ? `<ul class="deadline-list">${reg.map((i) => row(i, true)).join('')}</ul><p class="muted" data-live-empty hidden>列在這裡的項目都已經到期。</p>` : '<p class="muted">目前沒有。</p>'}
+</section>`;
+  page('deadlines/', { title: '到期與即將生效清單', description: '60 天內到期的信用卡回饋、數位帳戶利率與通路優惠，以及已公告尚未生效的新權益與需登錄的活動。', body, crumbs: [['', '首頁'], [null, '到期清單']], lastmod: TODAY });
+}
+
+// ---------- 關於 ----------
+{
+  const ctx = mk('about/');
+  const stat = (() => {
+    let page = 0, search = 0, low = 0, total = 0;
+    const scan = (s) => { if (!s) return; total++; if (s.confidence === 'low') low++; if (s.method === 'search') search++; else page++; };
+    for (const c of cards) for (const r of c.rewards) scan(r.source);
+    for (const p of payments) for (const r of p.rewards || []) scan(r.source);
+    for (const a of accounts) for (const t of a.tiers) scan(t.source);
+    for (const m of merchants) for (const t of m.tips || []) scan(t.source);
+    for (const it of invest) for (const f of it.facts || []) scan(f.source);
+    return { page, search, low, total };
+  })();
+  // 來源監看的數字一律轉成數字再輸出；日期格式不對就當作沒有
+  const watch = sourceState.length
+    ? { sources: sourceState.length, hash: sourceState.filter((x) => x.watch === 'hash').length }
+    : fresh ? { sources: num(fresh.counts?.sources), hash: num(fresh.counts?.watchedByFingerprint) } : null;
+  const fetchAge = lastFetch ? daysBetween(lastFetch, TODAY) : null;
+  const fetchedOn = sourceState.filter((x) => lastFetch && okDay(x) === lastFetch);
+  const fetched = { ok: fetchedOn.length, hash: fetchedOn.filter((x) => x.watch === 'hash').length };
+  const listDate = fresh && isDay(fresh.generatedAt) ? fresh.generatedAt : null;
+  const body = `<h1>關於省錢羅盤：資料來源、方法與聲明</h1>
+<h2 id="what">這個站是什麼</h2>
+<p>省錢羅盤是民間獨立整理的資訊站，協助你在消費前比較各信用卡與支付工具的估算回饋，並整理存款與理財的制度性資訊。比較範圍只限本站收錄的 ${cards.length} 張卡與 ${payments.length} 種支付工具，不是市面上所有的卡。本站不是銀行、發卡機構、電子支付機構或政府機關，不代辦、不收件、不經手金流。</p>
+<h2 id="method">資料怎麼來</h2>
+<ul class="plain">
+  <li><strong>以官方來源為依據：</strong>資料來自銀行、支付業者、商家與政府機關的官方頁面或文件。官方頁面當下無法直接讀取時，改依搜尋引擎顯示的官方頁面摘要整理，並逐筆標示。不轉載、不爬取其他比較網站或部落格的整理內容。</li>
+  <li><strong>每筆都有三個欄位：</strong>官方來源連結、最後查核日（依搜尋摘要整理的資料標為「整理」日）、有效期間。官方沒寫期限的會標示「官方未載明期限」。</li>
+  <li><strong>查核方式會標出來：</strong>「已對照官方頁面」表示查核時實際開啟官方頁面比對；「已讀官方頁面，部分條件待複核」表示讀過官方頁面，但還有條件沒有經過第二次核對；「依官方資訊的搜尋摘要整理」表示沒有直接讀到官方頁面本身；「待確認」的資料不會被列為首選。</li>
+  <li><strong>過期自動標示：</strong>頁面會依你開啟當天的日期判斷，到期的資料標為「已過期」，不參與排行。</li>
+  <li><strong>文字為自行改寫的摘要：</strong>不含全部條款，細節請點官方來源。</li>
+</ul>
+<p>目前收錄 ${stat.total} 筆資料，其中 ${stat.page} 筆為直接讀取官方頁面或文件、${stat.search} 筆為依搜尋摘要整理（沒有直接讀到官方頁面）、${stat.low} 筆標示為待確認。${DATA_DATE ? `各筆資料最近一次查核或整理的日期是 ${esc(fmtDate(DATA_DATE))}。` : ''}這一頁產生於 ${esc(fmtDate(TODAY))}。</p>
+<h2 id="update">資料怎麼保持最新</h2>
+<p>以下是本站設計的更新方式。這些步驟由原始碼專案的排程執行，排程沒有啟用或執行失敗時不會自動進行；實際的執行情形，請看這一節最後照實列出的日期，以及每頁頁尾的資料建置日。</p>
+<ul class="plain">
+  <li><strong>重新產生網站：</strong>本站設計為每天依當天日期重新產生一次，把已過期的優惠下架，並更新「到期清單」與各頁統計。不論有沒有重新產生，你開啟頁面時瀏覽器都會依當天日期再判斷一次到期狀態；頁面產生超過 ${STALE_DAYS} 天時，頁面上方會出現提醒。</li>
+  <li><strong>比對官方頁面：</strong>程式設計為每天讀取可以自動比對的官方來源${watch ? `（目前 ${watch.sources} 個來源中的 ${watch.hash} 個）` : ''}，和上次讀到的內容比對。官方頁面有變動、本站還沒複查的資料，會標上「官方頁面有更新，待複查」。</li>
+  <li><strong>無法自動比對的來源：</strong>其餘官方頁面需要執行程式才顯示內容，或會擋自動讀取，只能依查核日與到期日排入人工複查。自動比對也只能發現既有頁面的變動，發現不了銀行另開新頁面公告的新活動。</li>
+  <li><strong>複查：</strong>有變動、14 天內到期、或查核超過 45 天的資料會列入待複查清單，由維護者或自動化工具重新對照官方頁面後才更新查核日；到期的優惠會一併查有沒有接續方案。複查不是每天進行，也不保證在優惠到期前完成，每筆資料最後一次查核的日期都標在該筆資料上。</li>
+</ul>
+<p>${lastFetch ? `最近一次成功讀取官方來源做比對：${esc(fmtDate(lastFetch))}（當天 ${fetched.ok} 個來源讀取成功，其中 ${fetched.hash} 個可以自動比對內容${fetchAge > 1 ? `；這一頁產生時已是 ${fetchAge} 天前` : ''}）。${lastTry > lastFetch ? `之後在 ${esc(fmtDate(lastTry))} 又試過一次，沒有任何來源讀取成功。` : ''}` : `目前還沒有成功讀取官方來源做比對的紀錄。${lastTry ? `最近一次嘗試是 ${esc(fmtDate(lastTry))}，沒有任何來源讀取成功。` : ''}`}${listDate ? `待複查清單最近一次整理於 ${esc(fmtDate(listDate))}：${num(fresh.counts?.changed)} 個來源的頁面有變動待複查、${num(fresh.counts?.expiring)} 筆資料在 14 天內到期。` : ''}</p>
+<h2 id="rank">排行怎麼算</h2>
+<ul class="plain">
+  <li>只比較本站收錄的 ${cards.length} 張卡與 ${payments.length} 種支付工具；「估算最高」是指這個範圍之內，不代表市面上所有卡片。</li>
+  <li>依你輸入的消費金額（預設 ${fmtMoney(REF_AMOUNT)}），用各筆回饋的回饋率與上限估算回饋金額，由高到低排列。</li>
+  <li>達到上限後，超出的消費以該卡的基本回饋計算；未達最低消費門檻的不計。</li>
+  <li>需要特定資格、任務或登錄才有的回饋會標示「需達成條件」「需登錄」；排行第一名有這類門檻時，另外標出不需資格或登錄的最高回饋。也可以勾選「不看需達成資格或任務的優惠」。</li>
+  <li>估算沒有考慮你當月已經用掉多少上限、是否完成登錄或任務，實際回饋以帳單為準。</li>
+  <li>限新戶的優惠預設不列入，可以自行勾選加入。</li>
+  <li>本站沒有辦卡導流連結、推薦碼或廣告，排序不受任何合作關係影響。</li>
+</ul>
+<h2 id="disclaimer">聲明</h2>
+<ol class="plain">
+  <li><strong>以官方為準：</strong>優惠內容、回饋上限、適用通路、登錄名額與活動期間，以發卡機構或商家的官方公告與契約為準。優惠可能提前結束、額滿或變更。</li>
+  <li><strong>不保證即時與完整：</strong>本站盡力查核，但不保證資料即時、完整、無誤。${REPO_URL ? `發現錯誤請到 <a href="${esc(REPO_URL)}/issues" target="_blank" rel="noopener">GitHub 回報 ↗</a>。` : '本站內容與官方公告不同時，請以官方公告為準。'}</li>
+  <li><strong>不是個別建議：</strong>內容是一般性資訊，不是個別的財務、投資、稅務或法律建議；本站不對任何有價證券、基金或保險商品做分析或推介。</li>
+  <li><strong>利益揭露：</strong>本站目前未收受任何金融機構或商家的報酬，沒有推薦連結、推薦碼、贊助或廣告。日後若有，會在該內容上方清楚標示。</li>
+  <li><strong>商標：</strong>各銀行、支付與商家的名稱及商標屬各權利人所有，本站僅作指示性說明，不表示有合作、授權或贊助關係。本站不使用卡面圖片與機構標誌。</li>
+  <li><strong>風險提醒：</strong>信用卡循環利率與各項費用以各行公告為準。請量入為出，不要為了回饋而超額消費。高利活存多有金額上限、期間與任務條件。</li>
+  <li><strong>外部連結：</strong>連到第三方網站後，適用該網站的條款與隱私政策。</li>
+  <li><strong>政府資料：</strong>引用政府機關資料時，依各機關的資料開放宣告與政府資料開放授權條款使用，並於該筆資料標示提供機關與出處。</li>
+</ol>
+<h2 id="privacy">隱私</h2>
+<p>本站是純靜態網站，沒有會員、留言，也沒有安裝流量分析或廣告追蹤程式，不蒐集個人資料。頁面上的查詢器與試算欄位只在你的瀏覽器裡計算，不會送出。你勾選的「我有這張卡」、查詢器的消費金額與篩選條件、深色模式設定只存在你自己的瀏覽器（localStorage），不會傳到任何伺服器，清除瀏覽器的網站資料就能刪除。網站代管商可能保留一般的連線紀錄。${SPA ? '這個單頁版放在第三方的代管環境：該環境重新載入頁面時，會暫時保留你在欄位裡輸入的內容以便還原，並適用該環境自己的條款與隱私政策。' : ''}</p>
+${REPO_URL ? `<h2 id="source">原始碼與資料</h2>
+<p>網站程式與資料檔公開在 <a href="${esc(REPO_URL)}" target="_blank" rel="noopener">GitHub ↗</a>，資料的每次修改都有版本紀錄。</p>` : ''}`;
+  page('about/', { title: '關於、資料來源與聲明', description: '省錢羅盤的資料來源、查核方法、排行計算方式與比較範圍、免責聲明與隱私說明。', body, crumbs: [['', '首頁'], [null, '關於']] });
+}
+
+// ---------- 404 ----------
+page('404.html', { title: '找不到這個頁面', description: '找不到這個頁面，網址可能已經變更，請回省錢羅盤首頁重新查詢。', noindex: true, body: `<h1>找不到這個頁面</h1><p>網址可能已經變更。</p><p><a href="${BASE_PATH}">回首頁</a>　<a href="${BASE_PATH}channels/">看全部通路</a></p>` });
+
+// ---------- 輸出 ----------
+rmSync(dist, { recursive: true, force: true });
+mkdirSync(join(dist, 'assets'), { recursive: true });
+mkdirSync(join(dist, 'data'), { recursive: true });
+cpSync(join(root, 'src/assets'), join(dist, 'assets'), { recursive: true });
+if (!SPA) {
+  // 模組之間的 import 也帶上同一個版本，才不會出現新 app.js 配到快取裡的舊 engine.js
+  for (const f of readdirSync(join(dist, 'assets')).filter((x) => x.endsWith('.js'))) {
+    const file = join(dist, 'assets', f);
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/(from\s+['"]\.\/[\w.-]+\.js)(['"])/g, `$1?v=${ASSET_VER}$2`));
+  }
+}
+if (SPA) {
+  writeFileSync(join(dist, 'index.html'), pages.find((p) => p.path === '').html);
+  mkdirSync(join(dist, 'data/pages'), { recursive: true });
+  const bySection = new Map();
+  for (const p of pages) {
+    if (p.path.endsWith('.html')) continue;
+    const section = p.path === '' ? 'home' : p.path.split('/')[0];
+    if (!bySection.has(section)) bySection.set(section, []);
+    bySection.get(section).push(JSON.stringify({ path: p.path, title: p.title, main: p.main }));
+  }
+  for (const [section, list] of bySection) writeFileSync(join(dist, 'data/pages', `${section}.json`), `[\n${list.join(',\n')}\n]\n`);
+} else {
+  for (const p of pages) {
+    const file = p.path.endsWith('.html') ? join(dist, p.path) : join(dist, p.path, 'index.html');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, p.html);
+  }
+}
+// 瀏覽器端只需要試算與顯示會用到的欄位：整理過程的備註（source.note、quote、type）與內部 id 不送出去；空值也省略
+const KEEP = ['title', 'channels', 'excludeChannels', 'rate', 'baseRate', 'cap', 'minSpend', 'requirements', 'needRegistration', 'paymentNote', 'exclusions', 'audience', 'validFrom', 'validUntil'];
+const KEEP_SOURCE = ['url', 'title', 'method', 'verifiedAt', 'confidence', 'changedSince'];
+const pickKeys = (o, keys) => {
+  const out = {};
+  for (const k of keys) { const v = o[k]; if (v == null || v === false || (Array.isArray(v) && !v.length)) continue; out[k] = v; }
+  return out;
+};
+const slimReward = (r) => ({ ...pickKeys(r, KEEP), channels: r.channels || [], ...(r.source ? { source: pickKeys(r.source, KEEP_SOURCE) } : {}) });
+const siteData = {
+  builtAt: TODAY,
+  channels: channelsDoc,
+  // 查詢器不列「整個類別」的類別（沒有整類適用的回饋）；noPage 是其中沒有類別頁的
+  emptyCats, noPage: [...noPage],
+  cards: cards.map((c) => ({ id: c.id, issuer: c.issuer, name: c.name, rewards: c.rewards.map(slimReward) })),
+  payments: payments.map((p) => ({ id: p.id, name: p.name, rewards: (p.rewards || []).map(slimReward) })),
+  accounts: accounts.map((a) => ({ id: a.id, tiers: a.tiers.map((t) => ({ rate: t.rate, from: t.from, upTo: t.upTo, audience: t.audience, validFrom: t.validFrom, validUntil: t.validUntil, durationMonths: t.durationMonths || null })) })),
+};
+writeFileSync(join(dist, 'data/site-data.json'), JSON.stringify(siteData));
+if (!SPA) {
+  // lastmod 用各頁資料最後查核、生效或到期的日期（見 changedOf）；沒有對應資料的頁面（攻略、關於）不寫，避免每天重建就全站換日期
+  const urls = pages.filter((p) => !p.noindex).map((p) => `<url><loc>${esc(`${SITE_URL}/${p.path}`)}</loc>${p.lastmod ? `<lastmod>${p.lastmod}</lastmod>` : ''}</url>`).join('\n');
+  writeFileSync(join(dist, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`);
+  writeFileSync(join(dist, 'robots.txt'), `User-agent: *\nAllow: /\n\nSitemap: ${SITE_URL}/sitemap.xml\n`);
+}
+console.log(`built ${pages.length} pages → ${dist}（cards ${cards.length}, accounts ${accounts.length}, payments ${payments.length}, merchants ${merchants.length}, invest ${invest.length}; date ${TODAY}; links ${SPA ? 'spa' : EXPLICIT ? 'explicit' : 'clean'}; site ${SITE_URL}〔${siteUrl.from}〕）`);

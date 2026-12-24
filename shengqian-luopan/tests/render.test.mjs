@@ -1,0 +1,220 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildIndex, rank, headlineTier, headlineRate } from '../src/assets/engine.js';
+import { resultsList, matchLabel, answerLine, isPick, isFree, bestFree, pickNote, scopeNote, pendingText, safeUrl, sourceLine, rewardRow, rateCell, tierRange, rewardDetail } from '../src/assets/render.js';
+
+const T = '2026-12-24';
+const src = { url: 'https://example.com/a', title: '官方頁', verifiedAt: '2026-12-23', confidence: 'high', method: 'page' };
+const channels = {
+  categories: [
+    { id: 'cat-general', name: '國內一般消費', fallback: [] },
+    { id: 'cat-online', name: '網購', fallback: ['cat-general'] },
+    { id: 'cat-streaming', name: '影音與數位訂閱', fallback: ['cat-online', 'cat-general'] },
+    { id: 'cat-dining', name: '餐飲', fallback: ['cat-general'] },
+  ],
+  channels: [
+    { id: 'netflix', name: 'Netflix', category: 'cat-streaming', aliases: [] },
+    { id: 'momo', name: 'momo 購物網', category: 'cat-online', aliases: [] },
+  ],
+};
+const idx = buildIndex(channels);
+const channelName = (id) => idx.get(id)?.name || '';
+const R = (o) => ({ id: 'r', title: '回饋', channels: ['cat-general'], rate: 1, cap: { type: 'none' }, audience: 'all', validFrom: null, validUntil: null, source: src, ...o });
+const card = (id, rewards) => ({ id, issuer: '測試銀行', name: `${id} 卡`, rewards });
+const ctxFor = (target, extra = {}) => ({ today: T, amount: 1000, kind: 'card', target, channelName, ownerHref: (id) => `cards/${id}/`, ...extra });
+const count = (html, re) => (html.match(re) || []).length;
+
+test('rank：每筆結果帶上實際命中的通路或類別 id', () => {
+  const cards = [
+    card('named', [R({ channels: ['netflix'], rate: 5 })]),
+    card('stream', [R({ channels: ['cat-streaming'], rate: 4 })]),
+    card('online', [R({ channels: ['cat-online'], rate: 3 })]),
+    card('general', [R({ rate: 2 })]),
+  ];
+  const out = rank(cards, idx.get('netflix'), { today: T });
+  assert.deepEqual(out.map((e) => [e.owner.id, e.level, e.matchedId]), [['named', 0, 'netflix'], ['stream', 1, 'cat-streaming'], ['online', 2, 'cat-online'], ['general', 3, 'cat-general']]);
+});
+
+test('matchLabel：文字依命中的 id，而不是回退鏈的位置', () => {
+  const netflix = idx.get('netflix');
+  const label = (target, matchedId, level) => matchLabel({ matchedId, level }, { target, channelName });
+  assert.equal(label(netflix, 'netflix', 0), '指名此通路');
+  assert.equal(label(netflix, 'cat-streaming', 1), '影音與數位訂閱類別適用');
+  // 多層回退：第 2 層是網購類別，不能寫成一般消費
+  assert.equal(label(netflix, 'cat-online', 2), '網購類別適用');
+  assert.equal(label(netflix, 'cat-general', 3), '一般消費回饋');
+  // 類別頁：第 0 層是類別本身，第 1 層就已經是一般消費
+  const dining = idx.get('cat-dining');
+  assert.equal(label(dining, 'cat-dining', 0), '餐飲類別適用');
+  assert.equal(label(dining, 'cat-general', 1), '一般消費回饋');
+  assert.equal(label(idx.get('cat-general'), 'cat-general', 0), '一般消費回饋');
+  // 舊資料沒有 matchedId 時，從回退鏈推回去
+  assert.equal(matchLabel({ level: 2 }, { target: netflix, channelName }), '網購類別適用');
+});
+
+test('resultsList：分段輸出時「估算最高」只會出現在整份排行的第一名', () => {
+  const cards = Array.from({ length: 15 }, (_, i) => card(`c${i}`, [R({ rate: 15 - i })]));
+  const target = idx.get('momo');
+  const list = rank(cards, target, { today: T });
+  const ctx = ctxFor(target);
+  const head = resultsList(list.slice(0, 12), ctx);
+  const tail = resultsList(list.slice(12), ctx, 12);
+  assert.equal(count(head, /class="pick"/g), 1);
+  assert.equal(count(head, /class="result top"/g), 1);
+  assert.equal(count(tail, /class="pick"/g), 0);
+  assert.equal(count(tail, /class="result top"/g), 0);
+  assert.match(tail, /<ol class="results" start="13">/);
+  // 待確認的資料或估不出回饋時不標首選
+  assert.equal(isPick(list[0]), true);
+  assert.equal(isPick({ ...list[0], reward: { ...list[0].reward, source: { ...src, confidence: 'low' } } }), false);
+  assert.equal(isPick({ ...list[0], est: { value: 0 } }), false);
+  assert.equal(isPick(undefined), false);
+});
+
+test('結果卡：上限與到期日在摺疊外，條件與官方來源收在 details 裡但都還在', () => {
+  const reward = R({ channels: ['momo'], rate: 3, baseRate: 1, title: '網購 3%', validUntil: '2026-12-31', cap: { type: 'reward', scope: 'bonus', amount: 300, period: 'month' },
+    minSpend: 500, requirements: ['需登錄', '限正卡'], paymentNote: '限實體卡', exclusions: '不含禮券', needRegistration: true });
+  const target = idx.get('momo');
+  const html = resultsList(rank([card('a', [reward, R({ rate: 1, title: '一般 1%' })])], target, { today: T, amount: 1000 }), ctxFor(target));
+  const [outside, inside] = html.split('<details class="cond">');
+  assert.ok(inside, '有 details.cond');
+  assert.match(outside, /每月加碼回饋上限 300（基本回饋不受此限）/);
+  assert.match(outside, /至 2026\/12\/31 止/);
+  assert.match(outside, /需登錄/); // 提醒標籤
+  assert.match(outside, /約回饋 <strong>NT\$30<\/strong>/);
+  assert.match(inside, /<summary>條件 5 項、官方來源與查核日<\/summary>/);
+  for (const t of ['單筆或累積需滿 NT$500', '限正卡', '付款方式：限實體卡', '不適用：不含禮券', '其他方案', '一般 1%：1%', 'href="https://example.com/a"', '查核 2026/12/23']) assert.ok(inside.includes(t), t);
+  assert.ok(!/<details[^>]* open/.test(html), '預設收合');
+  // 待確認與官方頁面有更新的提醒要留在摺疊外
+  const low = resultsList(rank([card('b', [R({ channels: ['momo'], source: { ...src, confidence: 'low', changedSince: '2026-12-20' } })])], target, { today: T }), ctxFor(target));
+  assert.match(low.split('<details')[0], /待確認/);
+  assert.match(low.split('<details')[0], /官方頁面有更新，待複查/);
+  // 卡片頁的條件清單維持完整（含上限）
+  assert.match(rewardDetail(reward), /每月加碼回饋上限 300/);
+  assert.equal(rewardDetail(R({}), { cap: false }), '');
+});
+
+test('answerLine：第一名有門檻時，先講不需資格或登錄的最高回饋，再另列達成條件後的最高回饋', () => {
+  const target = idx.get('momo');
+  const list = rank([card('a', [R({ channels: ['momo'], rate: 3, audience: 'condition' })]), card('b', [R({ rate: 1 })])], target, { today: T, amount: 2000 });
+  const html = answerLine(list, { amount: 2000, kind: 'card' });
+  const rows = html.split('<span class="answer-row">').slice(1);
+  assert.equal(rows.length, 2);
+  // 第一列：不需條件的最高（b 卡 1%），帶完整的估算金額
+  assert.match(rows[0], /不需資格或登錄，估算最高/);
+  assert.match(rows[0], /測試銀行 b 卡<\/strong> 1%/);
+  assert.match(rows[0], /消費 NT\$2,000 約回饋 <strong>NT\$20<\/strong>/);
+  assert.ok(!rows[0].includes('a 卡'));
+  // 第二列：有門檻的最高（a 卡 3%），一定帶條件標籤
+  assert.match(rows[1], /達成條件後最高/);
+  assert.match(rows[1], /測試銀行 a 卡<\/strong> 3%（約 NT\$60）/);
+  assert.match(rows[1], /需達成條件/);
+  assert.equal(html.match(/href="#r-cards"/g).length, 1);
+  assert.equal(answerLine([], { amount: 1000, kind: 'card' }), '');
+  assert.equal(answerLine([{ ...list[0], reward: { ...list[0].reward, source: { ...src, confidence: 'low' } } }], { amount: 1000, kind: 'card' }), '');
+});
+
+test('answerLine：第一名沒有門檻時只有一行；全部都有門檻時標明需達成條件', () => {
+  const target = idx.get('momo');
+  const free = rank([card('a', [R({ channels: ['momo'], rate: 3 })]), card('b', [R({ rate: 5, audience: 'condition' }), R({ rate: 1 })])], target, { today: T, amount: 1000, noCondition: true });
+  const one = answerLine(free, { amount: 1000, kind: 'card' });
+  assert.match(one, /<span class="answer-k">估算最高<\/span><strong>測試銀行 a 卡<\/strong> 3%　消費 NT\$1,000 約回饋 <strong>NT\$30<\/strong>/);
+  assert.ok(!one.includes('answer-row'));
+  const onlyCond = rank([card('a', [R({ channels: ['momo'], rate: 3, needRegistration: true })])], target, { today: T });
+  assert.match(answerLine(onlyCond, { amount: 1000, kind: 'card' }), /估算最高（需登錄）<\/span><strong>測試銀行 a 卡/);
+  const newOnly = rank([card('a', [R({ channels: ['momo'], rate: 9, audience: 'new' })]), card('b', [R({ rate: 1 })])], target, { today: T, includeNew: true });
+  assert.match(answerLine(newOnly, { amount: 1000, kind: 'card' }), /新戶限定最高/);
+});
+
+test('bestFree：不需資格或登錄的最高回饋，也會看各卡排在後面的其他方案', () => {
+  const target = idx.get('momo');
+  const list = rank([
+    card('a', [R({ channels: ['momo'], rate: 5, audience: 'condition' }), R({ channels: ['momo'], rate: 3 })]),
+    card('b', [R({ channels: ['momo'], rate: 4, needRegistration: true }), R({ rate: 2 })]),
+    card('c', [R({ rate: 2.5 })]),
+  ], target, { today: T });
+  assert.equal(list[0].owner.id, 'a');
+  const free = bestFree(list);
+  assert.equal(free.owner.id, 'a');
+  assert.equal(free.reward.rate, 3); // a 卡的第二個方案，比 c 卡的 2.5% 高
+  assert.equal(isFree(list[0].reward), false);
+  assert.equal(isFree({ audience: 'all', needRegistration: true }), false);
+  assert.equal(isFree({ audience: 'new' }), false);
+  assert.equal(isFree({ audience: 'all', needRegistration: false }), true);
+  assert.equal(bestFree(rank([card('a', [R({ channels: ['momo'], rate: 5, audience: 'condition' })])], target, { today: T })), null);
+  assert.deepEqual([pickNote({ audience: 'condition' }), pickNote({ audience: 'all', needRegistration: true }), pickNote({ audience: 'new' }), pickNote({ audience: 'all' })], ['需達成條件', '需登錄', '限新戶', '']);
+});
+
+test('resultsList：有門檻的第一名在標示上寫明條件，並另外標出不需資格或登錄的最高那一列', () => {
+  const target = idx.get('momo');
+  const list = rank([card('a', [R({ channels: ['momo'], rate: 5, audience: 'condition' })]), card('b', [R({ channels: ['momo'], rate: 3 })]), card('c', [R({ rate: 1 })])], target, { today: T });
+  const html = resultsList(list, { ...ctxFor(target), free: bestFree(list) });
+  const items = html.split('<li class="result').slice(1);
+  assert.match(items[0], /<span class="pick">估算最高（需達成條件）<\/span>/);
+  assert.match(items[1], /<span class="pick-free">不需資格或登錄的最高<\/span>/);
+  assert.ok(!items[2].includes('pick'));
+  assert.equal(html.match(/class="pick"/g).length, 1);
+  // 第一名本身沒有門檻：只有「估算最高」，不重複標
+  const plain = rank([card('b', [R({ channels: ['momo'], rate: 3 })]), card('c', [R({ rate: 1 })])], target, { today: T });
+  const html2 = resultsList(plain, { ...ctxFor(target), free: bestFree(plain) });
+  assert.match(html2, /<span class="pick">估算最高<\/span>/);
+  assert.ok(!html2.includes('pick-free'));
+});
+
+test('估算值不寫成「實際」回饋率；範圍說明寫明只比較本站收錄的卡', () => {
+  const target = idx.get('momo');
+  const capped = rank([card('a', [R({ channels: ['momo'], rate: 10, baseRate: 1, cap: { type: 'reward', amount: 50, period: 'month', scope: 'total' } })])], target, { today: T, amount: 1000 });
+  const html = resultsList(capped, ctxFor(target));
+  assert.match(html, /換算回饋率約 5\.5%/);
+  assert.ok(!html.includes('實際'));
+  const note = scopeNote({ amount: 1000, total: 45, matched: 33, own: '你勾選了只看自己的 3 張卡。' });
+  assert.match(note, /^依消費 NT\$1,000 估算；只比較本站收錄的 45 張卡，其中 33 張在這裡有回饋資料。你勾選了只看自己的 3 張卡。/);
+  assert.match(note, /不代表市面上所有卡片/);
+  assert.match(pendingText(25, 45), /本站收錄的 45 張卡中，有 25 張的優惠已經到期、新一期權益還在查核/);
+});
+
+test('連結只接受 https：其他協定不輸出成連結', () => {
+  assert.equal(safeUrl('https://example.com/a?b=1'), 'https://example.com/a?b=1');
+  for (const bad of ['javascript:alert(1)', 'javascript:alert(1)//https://x', 'http://example.com', 'data:text/html,x', ' https://example.com', 'https://exa mple.com', 'https://x"onmouseover="y', '//example.com', '', null, undefined, 5, {}]) assert.equal(safeUrl(bad), '', String(bad));
+  const reward = R({ source: { ...src, url: 'javascript:alert(document.domain)', title: '壞連結' } });
+  const html = sourceLine(reward);
+  assert.ok(!html.includes('javascript:'));
+  assert.ok(!html.includes('<a '));
+  assert.match(html, /官方來源：壞連結/);
+  assert.match(sourceLine(R({})), /<a href="https:\/\/example\.com\/a" target="_blank" rel="noopener nofollow">/);
+});
+
+test('依搜尋摘要整理的資料，日期寫「整理」而不是「查核」', () => {
+  assert.match(sourceLine(R({ source: { ...src, method: 'search', confidence: 'medium' } })), /<span>整理 2026\/12\/23<\/span>/);
+  assert.match(sourceLine(R({})), /<span>查核 2026\/12\/23<\/span>/);
+});
+
+test('rewardRow：有對應頁面的通路輸出成連結，沒有的維持文字', () => {
+  const ctx = { today: T, channelName: (id) => idx.get(id)?.name || '', channelHref: (id) => (id === 'momo' ? '../../channels/momo/' : null) };
+  const html = rewardRow(R({ channels: ['momo', 'cat-general'] }), ctx);
+  assert.match(html, /適用：<a href="\.\.\/\.\.\/channels\/momo\/">[^<]+<\/a>、[^<]+<\/p>/);
+  assert.equal(html.match(/<a href="\.\.\//g).length, 1);
+  assert.ok(!rewardRow(R({ channels: ['momo'] }), { today: T, channelName: ctx.channelName }).includes('<a href="../'));
+});
+
+test('帳戶：最高利率的級距與它的適用條件', () => {
+  const acct = { tiers: [
+    { rate: 1.5, from: 0, upTo: null, audience: 'all', validFrom: null, validUntil: null },
+    { rate: 3, from: 0, upTo: 100000, audience: 'new', validFrom: null, validUntil: '2026-12-31', durationMonths: 6 },
+    { rate: 2, from: 0, upTo: 50000, audience: 'condition', validFrom: null, validUntil: '2027-06-30' },
+    { rate: 9, from: 0, upTo: 10000, audience: 'all', validFrom: null, validUntil: '2026-11-30' }, // 已過期，不算
+  ] };
+  assert.equal(headlineTier(acct, T), acct.tiers[1]);
+  assert.equal(headlineTier(acct, T, { includeNew: false }), acct.tiers[2]);
+  assert.equal(headlineRate(acct, T), 3);
+  assert.equal(headlineRate(acct, T, { includeNew: false }), 2);
+  assert.equal(headlineTier({ tiers: [acct.tiers[3]] }, T), null);
+  assert.equal(headlineRate({ tiers: [] }, T), 0);
+  const text = (html) => html.replace(/<[^>]+>/g, '');
+  assert.equal(text(rateCell(acct.tiers[1])), '3%NT$100,000 以內・限新戶・限前 6 個月・2026/12/31 前申請');
+  assert.equal(text(rateCell(acct.tiers[2])), '2%NT$50,000 以內・需達成條件・至 2027/06/30 止');
+  assert.equal(text(rateCell(acct.tiers[0])), '1.5%不限金額・官方未載明期限');
+  assert.equal(rateCell(null), '—');
+  assert.equal(tierRange({ from: 100001, upTo: 200000 }), 'NT$100,001–NT$200,000');
+  assert.equal(tierRange({ from: 300000, upTo: null }), 'NT$300,000 以上');
+});
