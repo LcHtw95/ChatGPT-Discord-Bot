@@ -21,6 +21,7 @@ const reportFile = arg('report', null);
 const today = process.env.BUILD_DATE || new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
 const days = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
 const UA = 'Mozilla/5.0 (compatible; shengqian-luopan-freshness/1.0)';
+const MAX_BYTES = 5 * 1024 * 1024;
 
 // ---- 1. 蒐集所有帶官方來源的紀錄 ----
 const SECTIONS = ['cards', 'accounts', 'payments', 'merchants', 'invest'];
@@ -55,9 +56,12 @@ function normalize(html) {
 const fingerprint = (text) => createHash('sha256').update(text).digest('hex').slice(0, 20);
 function grab(url) {
   return new Promise((resolve) => {
-    execFile('curl', ['-sL', '--compressed', '--max-time', '25', '-A', UA, '-H', 'Accept-Language: zh-TW,zh;q=0.9', '-w', '\n%{http_code}', url],
-      { maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
-        if (err && !stdout) return resolve({ status: 0, text: '' });
+    // 起始網址只准 https；轉址只准 http／https（有些官方網站會經 http 轉一手），最多 5 次；回應超過 5 MB 就放棄
+    execFile('curl', ['-sL', '--compressed', '--max-time', '25', '--proto', '=https', '--proto-redir', '=http,https', '--max-redirs', '5', '--max-filesize', String(MAX_BYTES),
+      '-A', UA, '-H', 'Accept-Language: zh-TW,zh;q=0.9', '-w', '\n%{http_code}', url],
+      { maxBuffer: MAX_BYTES + 1024 * 1024 }, (err, stdout) => {
+        // 沒有內容、內容超過大小限制（curl 結束碼 63）或撐爆緩衝區，都當作這次沒讀到，不拿殘缺的內容算指紋
+        if (err && (!stdout || err.code === 63 || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) return resolve({ status: 0, text: '' });
         const cut = stdout.lastIndexOf('\n');
         resolve({ status: Number(stdout.slice(cut + 1)) || 0, text: normalize(stdout.slice(0, cut)) });
       });
@@ -78,6 +82,7 @@ if (!offline) {
       else {
         next.failCount = 0;
         next.everOk = true;
+        next.okAt = today; // 最後一次讀取成功的日期（checkedAt 是最後一次嘗試，失敗也會更新）
         const b = await grab(url); // 讀兩次：兩次不同代表頁面帶有隨機內容，指紋不可靠
         const hash = fingerprint(a.text);
         next.len = a.text.length;
